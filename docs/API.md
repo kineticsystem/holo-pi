@@ -16,6 +16,9 @@
   - [Grade a Quilt](#grade-a-quilt)
   - [Save a Graded Quilt](#save-a-graded-quilt)
   - [The Parameters](#the-parameters)
+- [The Framings](#the-framings)
+  - [Frame a Medium](#frame-a-medium)
+  - [Get a View](#get-a-view)
 - [The Playlist](#the-playlist)
   - [Get the Playlist](#get-the-playlist)
   - [Set the Playlist](#set-the-playlist)
@@ -63,6 +66,10 @@ Requests and answers are JSON, except the upload, a multipart form, and a medium
 | `DELETE` | `/api/media/{id}/grade` | Removes its grade. | `204`, `400`, `404`, `501` |
 | `POST` | `/api/media/{id}/graded-copies` | Saves the quilt with its grade, as a new quilt. | `201`, `400`, `404`, `501`, `503` |
 | `GET` | `/api/grade-parameters` | What a grade is made of. | `200` |
+| `GET` | `/api/media/{id}/framing` | A medium's framing. | `200`, `404` |
+| `PUT` | `/api/media/{id}/framing` | Frames a quilt or a quilt video: zoom, pan and depth. | `200`, `400`, `404`, `501` |
+| `DELETE` | `/api/media/{id}/framing` | Removes its framing. | `204`, `400`, `404`, `501` |
+| `GET` | `/api/media/{id}/views/{index}` | One view of a quilt, with its grade, or of a quilt video's first frame. | `200`, `400`, `404`, `501`, `503` |
 | `GET` | `/api/playlist` | Which media play one after the other. | `200` |
 | `PUT` | `/api/playlist` | Sets them, and for how long each. | `200`, `400`, `404` |
 | `GET` | `/api/display` | What the Looking Glass shows. | `200` |
@@ -211,7 +218,7 @@ Content-Type: application/json
 {"name": "my helix_qs8x6a0.75.mp4"}
 ```
 
-Gives the medium another name, and answers the [medium](#the-medium). Its file, its id, its layout, its grade and its place in the library stay, and what the Looking Glass shows does not change. A layout in the new name is only text: the medium keeps the one it was uploaded with. The name keeps its file's extension: `my helix` becomes `my helix.mp4`.
+Gives the medium another name, and answers the [medium](#the-medium). Its file, its id, its layout, its grade, its framing and its place in the library stay, and what the Looking Glass shows does not change. A layout in the new name is only text: the medium keeps the one it was uploaded with. The name keeps its file's extension: `my helix` becomes `my helix.mp4`.
 
 | Status | When | Body |
 |---|---|---|
@@ -292,6 +299,67 @@ Answers the values of a grade, `items`, section by section, in the order to show
 | Tone Curve | `curve_shadows`, `curve_darks`, `curve_lights`, `curve_highlights`, and where these zones meet, `shadow_split`, `midtone_split`, `highlight_split` |
 | Color Mixer | `<band>_hue`, `<band>_saturation`, `<band>_luminance`, for the bands `red`, `orange`, `yellow`, `green`, `aqua`, `blue`, `purple` and `magenta` |
 | Effects | `structure`, `detail`, `sharpness` |
+
+## The Framings
+
+A framing is which part of a medium's picture the Looking Glass shows, and where its scene lies in depth: a zoom, a pan and a depth. It is kept beside the medium, in the library's index, as a [grade](#the-grades) is, and the file stays as uploaded. Quilts and quilt videos can be framed, not hologram videos, which are interleaved already and have no views, and only a screen drawn by the GPU, `--screen gl`, the container's, shows framings.
+
+### Frame a Medium
+
+```
+GET /api/media/{id}/framing
+PUT /api/media/{id}/framing
+DELETE /api/media/{id}/framing
+```
+
+```bash
+curl -X PUT -H "Content-Type: application/json" -d '{"zoom": 1.5, "pan_x": 0.1, "depth": 0.02}' http://holo.local:8095/api/media/8299c881/framing
+```
+
+```json
+{"zoom": 1.5, "pan_x": 0.1, "pan_y": 0.0, "depth": 0.02}
+```
+
+| Field | Range | Default | Meaning |
+|---|---|---|---|
+| `zoom` | 0.5 to 4 | `1` | How many times larger the picture is shown: 1 is the whole picture, 2 its half. Below 1 the picture is smaller than the screen, with black around it. |
+| `pan_x` | -1 to 1 | `0` | How far the picture is moved to the right, in widths of it, before the zoom; below 0, to the left. |
+| `pan_y` | -1 to 1 | `0` | How far the picture is moved up, in heights of it, before the zoom; below 0, down. |
+| `depth` | -0.5 to 0.5 | `0` | How far the scene is moved towards the viewer, or away below 0: the shift of the last view against the first, in widths of the picture. What then lies on the screen is the sharpest. |
+
+Each view is framed the same way, so the scene keeps its depth, and the depth shifts each view sideways by its distance from the middle view, which stays in place. A view never shows its neighbour in the quilt: what the framing leaves empty is black.
+
+`PUT` replaces the whole framing: a value not given is at its default. If the Looking Glass shows the quilt, it answers once the quilt is drawn with the framing, about 23 ms later on a Pi 5: a client can send one request after another to follow the mouse. A quilt with a grade takes longer for the first two steps after its grade changed, up to about 0.4 seconds with a tool that looks around each pixel, then the same 23 ms. A video takes the framing from its next frame. If the medium cannot be shown yet, the framing is kept. It answers the framing, as `GET` does: every value, those of the whole picture for a medium that has none.
+
+The server writes the framing to its disk a second after the last change, and it stays after a restart, in the [playlist](#the-playlist) and under another name. An upload that replaces a medium of the same name has no framing; a [graded copy](#save-a-graded-quilt) has that of its quilt, as the framing is not in its pixels. `DELETE` shows the whole picture again, at its own depth, and answers `204`, with no body.
+
+| Status | When | Body |
+|---|---|---|
+| `200` | The medium has this framing. | The framing. |
+| `400` | A hologram video: it has no views to frame. | An [error](#errors). |
+| `404` | An id the library does not have. | An [error](#errors). |
+| `422` | A value out of its range. | An [error](#errors). |
+| `501` | The screen is not drawn by the GPU. | An [error](#errors). |
+
+### Get a View
+
+```
+GET /api/media/{id}/views/{index}
+```
+
+```bash
+curl -o middle.jpg http://holo.local:8095/api/media/8299c881/views/24
+```
+
+Answers one view of a quilt, a JPEG of the view's size in the quilt, e.g. 420 x 560, with the quilt's grade, as the Looking Glass shows it but for the framing. Of a quilt video, it answers the view of its first frame. The views count from 0, the first of the bottom row, to columns x rows - 1; the web page frames a medium on its middle one, 24 of 48. The answer is not to be kept by a cache, `Cache-Control: no-store`, as a grade changes it. It takes about 0.1 seconds on a Pi 5 for a graded quilt.
+
+| Status | When | Body |
+|---|---|---|
+| `200` | The view. | A JPEG. |
+| `400` | A hologram video: it has no views. | An [error](#errors). |
+| `404` | An id the library does not have, or a view the medium does not have. | An [error](#errors). |
+| `501` | A video, and the server has no PyAV. | An [error](#errors). |
+| `503` | A graded quilt, and the Looking Glass is not ready: the GPU, which grades the view, draws only with its screen. | An [error](#errors). |
 
 ## The Playlist
 
@@ -482,11 +550,11 @@ Every error has the same body, with what went wrong and what to check:
 
 | Status | Meaning |
 |---|---|
-| `400` | The request cannot work, whatever the Looking Glass: not an image nor a video, no layout, a hologram video of another size, a name no file can have, a video to grade, no grade to save, seconds for a video or loops for a quilt, an empty playlist, or nothing to show. |
+| `400` | The request cannot work, whatever the Looking Glass: not an image nor a video, no layout, a hologram video of another size, a name no file can have, a video to grade, no grade to save, a hologram video to frame, seconds for a video or loops for a quilt, an empty playlist, or nothing to show. |
 | `404` | No medium of this id or name. |
 | `409` | Another medium has the new name. |
 | `422` | A field is missing, of the wrong type or out of its range: `{"error": "invalid request: body.columns: ..."}`. |
-| `501` | A video, and the server has no PyAV; or a grade, and the screen is not drawn by the GPU. |
+| `501` | A video, and the server has no PyAV; or a grade or a framing, and the screen is not drawn by the GPU. |
 | `503` | The Looking Glass is not ready: no calibration, no screen of its size, or the screen is held by a desktop. See [Troubleshooting](../README.md#troubleshooting). |
 
 ## Clients
