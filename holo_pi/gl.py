@@ -82,22 +82,47 @@ void main() {
 TEXEL = b"""
 uniform vec2 screen;
 uniform float pitch, tilt, center, subp;
-uniform int inverted, reversed;
+uniform int inverted, reversed, framed;
 uniform ivec2 grid, quiltSize;
+uniform vec4 framing;  // The zoom, the pan, x and y, and the depth: see framing.py.
 
-// The pixel of the quilt that sub-pixel i of the screen shows, as interleave.py's table() works it out; uv is the
-// screen's pixel from the bottom left, in fractions of the screen; the quilt's rows from the top.
-ivec2 texel(int i, vec2 uv) {
+// The view that sub-pixel i of the screen shows, counted as the lenses show them; uv is the screen's pixel from the
+// bottom left, in fractions of the screen.
+int shownView(int i, vec2 uv) {
     float position = fract((uv.x + float(i) * subp + uv.y * tilt) * pitch - center);
     if (inverted != 0) position = 1.0 - position;
     int views = grid.x * grid.y;
-    int view = min(int(floor(position * float(views))), views - 1);
+    return min(int(floor(position * float(views))), views - 1);
+}
+
+// The pixel of the quilt that sub-pixel i of the screen shows, as interleave.py's table() works it out; the quilt's
+// rows from the top.
+ivec2 texel(int i, vec2 uv) {
+    int views = grid.x * grid.y;
+    int view = shownView(i, uv);
     if (reversed != 0) view = views - 1 - view;
     float x = (float(view % grid.x) + uv.x) / float(grid.x);
     float y = (float(view / grid.x) + uv.y) / float(grid.y);
     int column = clamp(int(x * float(quiltSize.x)), 0, quiltSize.x - 1);
     int row = quiltSize.y - 1 - clamp(int(y * float(quiltSize.y)), 0, quiltSize.y - 1);
     return ivec2(column, row);
+}
+
+// The same with a framing, when `framed` is set: the place in the quilt, in pixels, between its pixels, to read it
+// smoothly, and the centres of the first and the last pixel of its view, to stay in it. False outside the view, which
+// is black.
+bool framedTexel(int i, vec2 uv, out vec2 at, out vec2 first, out vec2 last) {
+    int views = grid.x * grid.y;
+    int view = shownView(i, uv);
+    vec2 place = 0.5 + (uv - 0.5) / framing.x - framing.yz;
+    place.x += framing.w * (float(view) / float(max(views - 1, 1)) - 0.5);
+    if (reversed != 0) view = views - 1 - view;
+    vec2 size = vec2(quiltSize) / vec2(grid);
+    vec2 corner = vec2(float(view % grid.x), float(grid.y - 1 - view / grid.x)) * size;
+    at = corner + vec2(place.x, 1.0 - place.y) * size;
+    first = corner + 0.5;
+    last = corner + size - 0.5;
+    return place == clamp(place, 0.0, 1.0);
 }
 """
 
@@ -110,7 +135,20 @@ uniform vec3 toRgb[3];
 uniform vec3 yuvOffset;
 out vec4 colour;
 """ + TEXEL + b"""
+float framedChannel(int i, vec2 uv) {
+    vec2 place, first, last;
+    if (!framedTexel(i, uv, place, first, last)) return 0.0;
+    vec2 size = vec2(quiltSize);
+    vec2 at = clamp(place, first, last) / size;
+    if (source == 0) return texture(plane0, at)[i];
+    // The colour's pixels are twice as large: a pixel more from the view's edge.
+    vec2 around = clamp(place, first + 0.5, last - 0.5) / size;
+    vec3 yuv = vec3(texture(plane0, at).r, texture(plane1, around).r, texture(plane2, around).r);
+    return clamp(dot(toRgb[i], yuv - yuvOffset), 0.0, 1.0);
+}
+
 float channel(int i, vec2 uv) {
+    if (framed != 0) return framedChannel(i, uv);
     ivec2 at = texel(i, uv);
     if (source == 0) return texelFetch(plane0, at, 0)[i];
     // YUV 4:2:0: the colour of the 2 x 2 pixels around.
@@ -188,6 +226,7 @@ class _Libraries:
             ("glGetUniformLocation", c_int, c_uint, c_char_p), ("glUniform1f", None, c_int, c_float),
             ("glUniform2f", None, c_int, c_float, c_float), ("glUniform1i", None, c_int, c_int),
             ("glUniform2i", None, c_int, c_int, c_int), ("glUniform3f", None, c_int, c_float, c_float, c_float),
+            ("glUniform4f", None, c_int, c_float, c_float, c_float, c_float),
             ("glUniform3fv", None, c_int, c_int, POINTER(c_float)),
             ("glUniform1fv", None, c_int, c_int, POINTER(c_float)),
             ("glUniformMatrix3fv", None, c_int, c_int, ctypes.c_ubyte, POINTER(c_float)),
@@ -282,6 +321,7 @@ class Renderer:
         self.sets = [[None] * 3, [None] * 3]  # Per set and plane: (texture, format, width, height).
         self.turn = 0
         self.graded = None  # The quilt shown with a grade, see gl_grade.py.
+        self.plain = None  # The quilt shown without one, and its set of textures: (picture, turn).
         self.redraw = None  # Draws what is on the screen once more; None for black.
         self.mover = None  # The transitions, once there is one.
 
@@ -293,6 +333,7 @@ class Renderer:
         set of textures, and binds them."""
         gl = self.gl
         self.turn ^= 1
+        self.plain = None
         textures = self.sets[self.turn]
         for unit, (internal, format, width, height, row, pointer) in enumerate(planes):
             if max(width, height) > self.largest:
@@ -306,8 +347,11 @@ class Renderer:
                 handle = c_uint()
                 gl.glGenTextures(1, byref(handle))
                 gl.glBindTexture(GL_TEXTURE_2D, handle)
-                gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST)
-                gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST)
+                # Read between its pixels by a framing only: texelFetch takes the pixel itself.
+                gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+                gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+                for axis in (GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T):
+                    gl.glTexParameteri(GL_TEXTURE_2D, axis, GL_CLAMP_TO_EDGE)
                 gl.glTexStorage2D(GL_TEXTURE_2D, 1, internal, width, height)
                 textures[unit] = texture = (handle.value, internal, width, height)
             gl.glBindTexture(GL_TEXTURE_2D, texture[0])
@@ -315,8 +359,9 @@ class Renderer:
             gl.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, format, GL_UNSIGNED_BYTE, pointer)
         gl.glPixelStorei(GL_UNPACK_ROW_LENGTH, 0)
 
-    def set_interleaving(self, uniform, layout, calibration, reverse, quilt_size):
-        """Sets the uniforms of TEXEL, of the program in use, through `uniform`, which finds them by name."""
+    def set_interleaving(self, uniform, layout, calibration, reverse, quilt_size, framing=None):
+        """Sets the uniforms of TEXEL, of the program in use, through `uniform`, which finds them by name. Without
+        a framing, or with one that changes nothing, each sub-pixel takes its pixel of the quilt as it is."""
         gl = self.gl
         gl.glUniform2f(uniform("screen"), self.width, self.height)
         gl.glUniform1f(uniform("pitch"), calibration.pitch)
@@ -327,6 +372,10 @@ class Renderer:
         gl.glUniform1i(uniform("reversed"), int(reverse))
         gl.glUniform2i(uniform("grid"), layout.columns, layout.rows)
         gl.glUniform2i(uniform("quiltSize"), *quilt_size)
+        framed = framing is not None and framing.changes
+        gl.glUniform1i(uniform("framed"), int(framed))
+        if framed:
+            gl.glUniform4f(uniform("framing"), *framing.uniform)
 
     def _put(self, draw):
         """Draws a hologram with `draw`, into a transition, if there is one."""
@@ -360,12 +409,12 @@ class Renderer:
         """Draws the transition under way as it is now."""
         self.mover.blend(self.clock())
 
-    def _draw(self, source, layout=None, calibration=None, reverse=False, quilt_size=(1, 1)):
+    def _draw(self, source, layout=None, calibration=None, reverse=False, quilt_size=(1, 1), framing=None):
         """Draws the hologram of what was uploaded last."""
         textures = [texture[0] for texture in self.sets[self.turn] if texture is not None]
-        self._put(lambda: self._draw_textures(textures, source, layout, calibration, reverse, quilt_size))
+        self._put(lambda: self._draw_textures(textures, source, layout, calibration, reverse, quilt_size, framing))
 
-    def _draw_textures(self, textures, source, layout, calibration, reverse, quilt_size):
+    def _draw_textures(self, textures, source, layout, calibration, reverse, quilt_size, framing):
         gl, uniform = self.gl, self._uniform
         gl.glUseProgram(self.program)
         for unit, texture in enumerate(textures):
@@ -374,12 +423,16 @@ class Renderer:
         gl.glUniform1i(uniform("source"), source)
         gl.glUniform2f(uniform("screen"), self.width, self.height)
         if calibration is not None:
-            self.set_interleaving(uniform, layout, calibration, reverse, quilt_size)
+            self.set_interleaving(uniform, layout, calibration, reverse, quilt_size, framing)
         gl.glDrawArrays(GL_TRIANGLES, 0, 3)
 
-    def quilt(self, picture, layout, calibration, reverse=False, grade=None):
-        """Draws the hologram of a quilt, an RGB array, rows from the top, with a grade, if any: the same picture
-        again, with another grade, is much faster, as what does not depend on the grade is kept."""
+    def draw_quilt_texture(self, texture, layout, calibration, reverse, quilt_size, framing=None):
+        """Draws the hologram of a quilt that is a texture already, RGB, its rows from the top: for gl_grade.py."""
+        self._draw_textures([texture], QUILT_RGB, layout, calibration, reverse, quilt_size, framing)
+
+    def quilt(self, picture, layout, calibration, reverse=False, grade=None, framing=None):
+        """Draws the hologram of a quilt, an RGB array, rows from the top, with a grade and a framing, if any: the
+        same picture again, with another grade, is much faster, as what does not depend on the grade is kept."""
         key = (id(picture), layout, calibration, reverse)
         if self.graded is not None and self.graded.key != key:
             self._drop_graded()
@@ -388,15 +441,21 @@ class Renderer:
                 from .gl_grade import GradedQuilt
                 self.graded = GradedQuilt(self, key, picture, layout, calibration, reverse)
             graded = self.graded
-            self._put(lambda: graded.draw(grade))
+            self._put(lambda: graded.draw(grade, framing))
             return
-        picture = np.ascontiguousarray(picture)
+        if self.plain is not None and self.plain[0] is picture:  # Another framing of it: on the GPU already.
+            self.turn = self.plain[1]
+        else:
+            data = np.ascontiguousarray(picture)
+            height, width = data.shape[:2]
+            self._upload([(GL_RGB8, GL_RGB, width, height, width, data.ctypes.data)])
+            self.plain = (picture, self.turn)
         height, width = picture.shape[:2]
-        self._upload([(GL_RGB8, GL_RGB, width, height, width, picture.ctypes.data)])
-        self._draw(QUILT_RGB, layout, calibration, reverse, (width, height))
+        self._draw(QUILT_RGB, layout, calibration, reverse, (width, height), framing)
 
-    def quilt_frame(self, frame, layout, calibration, reverse=False):
-        """Draws the hologram of a quilt video's frame, a PyAV VideoFrame in YUV 4:2:0, yuv420p, as decoded."""
+    def quilt_frame(self, frame, layout, calibration, reverse=False, framing=None):
+        """Draws the hologram of a quilt video's frame, a PyAV VideoFrame in YUV 4:2:0, yuv420p, as decoded, with a
+        framing, if any."""
         self._drop_graded()
         if frame.format.name != "yuv420p":
             frame = frame.reformat(format="yuv420p")
@@ -408,7 +467,7 @@ class Renderer:
         rows, offset = YUV[(getattr(frame, "colorspace", 0) == BT709, getattr(frame, "color_range", 0) == FULL_RANGE)]
         self.gl.glUniform3fv(self._uniform("toRgb"), 3, (c_float * 9)(*np.ravel(rows)))
         self.gl.glUniform3f(self._uniform("yuvOffset"), *offset)
-        self._draw(QUILT_YUV, layout, calibration, reverse, (width, height))
+        self._draw(QUILT_YUV, layout, calibration, reverse, (width, height), framing)
 
     def hologram(self, picture):
         """Draws a hologram already interleaved, of the screen's size: RGB, or XRGB8888, blue, green, red and a
@@ -519,6 +578,7 @@ class GlScreen:
 
     name = "gl"
     grades = True  # show_quilt() takes a grade.
+    framings = True  # show_quilt() and show_quilt_frame() take a framing.
 
     def __init__(self, folder=CARDS):
         self.folder = folder
@@ -558,18 +618,19 @@ class GlScreen:
         height, width = hologram.shape[:2]
         return self._call(lambda: self._present(width, height, lambda renderer: renderer.hologram(hologram)))
 
-    def show_quilt(self, picture, layout, calibration, reverse=False, grade=None):
-        """Shows the hologram of a quilt, an RGB array, interleaved by the GPU, with a grade, if any. Returns
-        where."""
+    def show_quilt(self, picture, layout, calibration, reverse=False, grade=None, framing=None):
+        """Shows the hologram of a quilt, an RGB array, interleaved by the GPU, with a grade and a framing, if any.
+        Returns where."""
         return self._call(lambda: self._present(
             calibration.width, calibration.height,
-            lambda renderer: renderer.quilt(picture, layout, calibration, reverse, grade)))
+            lambda renderer: renderer.quilt(picture, layout, calibration, reverse, grade, framing)))
 
-    def show_quilt_frame(self, frame, layout, calibration, reverse=False):
-        """Shows the hologram of a quilt video's frame, a PyAV VideoFrame, interleaved by the GPU. Returns where."""
+    def show_quilt_frame(self, frame, layout, calibration, reverse=False, framing=None):
+        """Shows the hologram of a quilt video's frame, a PyAV VideoFrame, interleaved by the GPU, with a framing,
+        if any. Returns where."""
         return self._call(lambda: self._present(
             calibration.width, calibration.height,
-            lambda renderer: renderer.quilt_frame(frame, layout, calibration, reverse)))
+            lambda renderer: renderer.quilt_frame(frame, layout, calibration, reverse, framing)))
 
     def transition(self, kind, seconds):
         """The next picture shown comes with a transition from the one on the screen, see transition.py, drawn while

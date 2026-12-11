@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest';
 import { medium } from '../test/FakeHoloPiApi';
-import { holoPiReducer, initialState, selectGradable, selectGradeSources, selectNoTransitions, selectPlaying, selectShownId } from './holoPiStore';
+import { holoPiReducer, initialState, selectFramable, selectGradable, selectGradeSources, selectNoTransitions, selectPlaying, selectShownId } from './holoPiStore';
 
 const listed = holoPiReducer(initialState, {
   type: 'mediaListed', list: { items: [medium({ id: 'a', size: 100 }), medium({ id: 'b', size: 50 })], size: 150, free: 1000 },
@@ -93,6 +93,19 @@ describe('the store', () => {
     expect(selectGradable(listed).id).toBeNull();
     const drm = { version: '0.1.0', screen: 'drm', looking_glass: null, calibration_error: null, display: shows('quilt').display! };
     expect(selectGradable(holoPiReducer(listed, { type: 'statusRead', status: drm })).why).toContain('GPU');
+  });
+
+  test('the quilt or the quilt video shown can be framed, through the GPU, and nothing else', () => {
+    function shows(kind: 'quilt' | 'quilt video' | 'hologram video') {
+      const display = { ...initialDisplay(), source: 'media', media: medium({ id: 'b', kind }) } as const;
+      return holoPiReducer(listed, { type: 'displayRead', display });
+    }
+    expect(selectFramable(shows('quilt')).medium?.id).toBe('b');
+    expect(selectFramable(shows('quilt video')).medium?.id).toBe('b');
+    expect(selectFramable(shows('hologram video'))).toEqual({ medium: null, why: expect.stringContaining('no views') });
+    expect(selectFramable(listed).why).toContain('Show a quilt');
+    const drm = { version: '0.1.0', screen: 'drm', looking_glass: null, calibration_error: null, display: shows('quilt').display! };
+    expect(selectFramable(holoPiReducer(listed, { type: 'statusRead', status: drm })).why).toContain('GPU');
   });
 });
 

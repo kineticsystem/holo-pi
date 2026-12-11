@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, Optional
 
+import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi import Path as FastApiPath
 from fastapi.exceptions import RequestValidationError
@@ -38,6 +39,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import __version__
 from .calibration import find_calibration, load_calibration, mount_drives
+from .framing import RANGES, Framing, view_of
 from .grade import PARAMETERS, Grade
 from .interleave import Interleaver
 from .layout import Layout
@@ -49,7 +51,7 @@ from .screen import open_screen
 from .transition import CUT
 from .transition import KINDS as TRANSITIONS
 from .transition import SECONDS as TRANSITION_SECONDS
-from .video import NoPyAV, Player, Unplayable, VideoError, hologram_pictures, step, yuv_frames
+from .video import NoPyAV, Player, Unplayable, VideoError, first_frame, hologram_pictures, step, yuv_frames
 
 log = logging.getLogger(__name__)
 
@@ -65,6 +67,8 @@ PLAYLIST = "playlist.json"
 MEDIA, TEST_PATTERN, DEFAULT = "media", "test pattern", "default"
 # How long an upload waits for the video's first frame on the screen, before it answers.
 STARTED_S = 10
+# The quality of a view's JPEG, GET /api/media/{id}/views/{index}.
+VIEW_QUALITY = 90
 # The codec that a Raspberry Pi 5's hardware decoder decodes.
 HARDWARE_CODEC = "hevc"
 
@@ -120,8 +124,12 @@ class CannotGrade(ValueError):
     """A medium that cannot be graded, a video, or a quilt that has no grade to save."""
 
 
+class CannotFrame(ValueError):
+    """A medium that has no views to frame: a hologram video, interleaved already."""
+
+
 class NoGpu(RuntimeError):
-    """No quilt can be graded: the screen is not drawn by the GPU."""
+    """Nothing can be graded or framed: the screen is not drawn by the GPU."""
 
 
 class Display:
@@ -340,13 +348,72 @@ class Display:
         # smaller.
         Image.fromarray(graded).save(file, "PNG", compress_level=1)
         file.seek(0)
-        return self.library.add_copy(file, item, "-graded", ".png")
+        copy = self.library.add_copy(file, item, "-graded", ".png")
+        if item.framing:  # Shown as its original is: the framing is not in its pixels.
+            self.library.set_framing(copy, self.framing(item))
+        return copy
 
     def _check_gradable(self, item):
         if item.is_video:
             raise CannotGrade(f"{item.name} is a {item.kind}: only a quilt can be graded")
         if not getattr(self.screen, "grades", False):
             raise NoGpu("grading needs a screen drawn by the GPU: start the server with --screen gl")
+
+    # The framings.
+
+    def framing(self, item):
+        """The framing of a library's item, kept beside it."""
+        return Framing.of(item.framing)
+
+    def set_framing(self, item, framing):
+        """Keeps the framing of a library's quilt or quilt video, and shows it with it at once, if it is shown: a
+        video from its next frame. Raises CannotFrame for a hologram video, and NoGpu without a GPU."""
+        self._check_framable(item)
+        if not getattr(self.screen, "framings", False):
+            raise NoGpu("framing needs a screen drawn by the GPU: start the server with --screen gl")
+        with self.lock:
+            self.library.set_framing(item, framing)
+            if self.quilt is not None and self.quilt.id == item.id:
+                try:
+                    self._show()
+                except RuntimeError:
+                    pass  # Shown with it as soon as it can be: GET /api/display says why not yet.
+
+    def _check_framable(self, item):
+        if item.layout is None:
+            raise CannotFrame(f"{item.name} is a {item.kind}, interleaved already: it has no views")
+
+    def _framed(self, id):
+        """What show_quilt() and show_quilt_frame() take more for the library's item of this id: its framing, if it
+        has one and the screen can."""
+        item = self.library.find(id=id) if id else None
+        if item is None or not item.framing or not getattr(self.screen, "framings", False):
+            return {}
+        return {"framing": self.framing(item)}
+
+    def view(self, item, index):
+        """One view of a library's quilt, with its grade, or of the first frame of its quilt video: a JPEG's bytes.
+        Raises CannotFrame for a hologram video, KeyError for a view it does not have, and RuntimeError if the GPU
+        cannot grade it yet."""
+        self._check_framable(item)
+        layout = item.layout
+        if not 0 <= index < layout.views:
+            raise KeyError(f"no view {index}: {item.name} has the views 0 to {layout.views - 1}")
+        if item.is_video:
+            picture = first_frame(self.library.path(item), item.name)
+        else:
+            with self.lock:
+                picture = self.picture if self.quilt is not None and self.quilt.id == item.id else None
+            if picture is None:
+                picture = read_quilt(self.library.path(item), item.name)
+        view = np.ascontiguousarray(view_of(picture, layout, index))
+        grade = self.grade(item)
+        if grade.changes and getattr(self.screen, "grades", False):
+            # A view is filtered alone, so the view alone is graded as it is in its quilt.
+            view = self.screen.grade_quilt(view, Layout(1, 1), self.calibration(), grade)
+        file = io.BytesIO()
+        Image.fromarray(view).save(file, "JPEG", quality=VIEW_QUALITY)
+        return file.getvalue()
 
     # What is shown.
 
@@ -382,7 +449,8 @@ class Display:
             if hasattr(self.screen, "show_quilt"):  # The GPU interleaves it.
                 item = self.library.find(id=quilt.id) if quilt.id else None
                 graded = {"grade": self.grade(item)} if item is not None and item.grade else {}
-                shown_on = self.screen.show_quilt(self.picture, layout, calibration, quilt.reverse, **graded)
+                shown_on = self.screen.show_quilt(self.picture, layout, calibration, quilt.reverse, **graded,
+                                                  **self._framed(quilt.id))
             else:
                 hologram = self._interleaver(calibration, layout, quilt.width, quilt.height, quilt.reverse)
                 shown_on = self.screen.show(hologram(self.picture))
@@ -428,7 +496,9 @@ class Display:
         by the processor, on the decoder's thread, which a Raspberry Pi 5 does about 10 times a second."""
         layout = Layout(video.columns, video.rows)
         if hasattr(self.screen, "show_quilt_frame"):
-            return (lambda frame: self.screen.show_quilt_frame(frame, layout, calibration, video.reverse)), yuv_frames
+            # Its framing as it is at each frame: it may change while the video plays.
+            return (lambda frame: self.screen.show_quilt_frame(frame, layout, calibration, video.reverse,
+                                                               **self._framed(video.id))), yuv_frames
         interleaver = self._interleaver(calibration, layout, video.width, video.height, video.reverse)
         return self.screen.show, (lambda frame: interleaver(frame.to_ndarray(format="rgb24")))
 
@@ -676,6 +746,8 @@ TAGS = [
                                      "download and remove them."},
     {"name": "grades", "description": "How a quilt's light and colours are changed when it is shown: "
                                       "kept beside the quilt, whose file stays as uploaded."},
+    {"name": "framings", "description": "How much of a quilt's or a quilt video's picture is shown, and how deep it "
+                                        "stands: kept beside the medium, whose file stays as uploaded."},
     {"name": "display", "description": "What the Looking Glass shows: a medium of the library, the test pattern, "
                                        "the playlist, or black."},
     {"name": "playlist", "description": "Which media play one after the other, and for how long each."},
@@ -831,6 +903,23 @@ GradeModel = create_model(
     **{parameter.id: (float, Field(parameter.default, ge=parameter.minimum, le=parameter.maximum,
                                    description=parameter.description, examples=[parameter.default]))
        for parameter in PARAMETERS})
+
+
+def _framing_field(name, description, example):
+    least, most, default = RANGES[name]
+    return Field(default, ge=least, le=most, description=description, examples=[example])
+
+
+class FramingModel(BaseModel):
+    zoom: float = _framing_field("zoom", "How many times larger the picture is shown: 1 is the whole picture, 2 its "
+                                         "half, below 1 it is smaller than the screen, with black around it.", 1.5)
+    pan_x: float = _framing_field("pan_x", "How far the picture is moved to the right, in widths of it, before the "
+                                           "zoom; below 0, to the left.", 0.1)
+    pan_y: float = _framing_field("pan_y", "How far the picture is moved up, in heights of it, before the zoom; "
+                                           "below 0, down.", -0.05)
+    depth: float = _framing_field("depth", "How far the scene is moved towards the viewer, or away below 0: the shift "
+                                           "of the last view against the first, in widths of the picture. What then "
+                                           "lies on the screen is the sharpest.", 0.02)
 
 
 class GradeParameterModel(BaseModel):
@@ -1061,6 +1150,68 @@ def create_app(display, web=None):
         response.headers["Location"] = f"/api/media/{saved.id}"
         return display.item_status(saved)
 
+    # The framings.
+
+    @app.get("/api/media/{id}/views/{index}", tags=["framings"], summary="Get a view of a medium",
+             response_class=Response,
+             responses={200: {"content": {"image/jpeg": {}}, "description": "The view, a JPEG of its size in the "
+                                                                            "quilt."},
+                        **error(400, "A hologram video: it has no views."),
+                        **error(404, "No medium of this id, or no view of this number."),
+                        **error(501, "A video, and the server has no PyAV, python3-av."),
+                        **error(503, "The Looking Glass is not ready: the GPU, which grades the view, draws only "
+                                     "with its screen.")})
+    def get_view(id: str = FastApiPath(description="The medium's id.", examples=["3f9a1c2e"]),
+                 index: int = FastApiPath(ge=0, description="The view, from 0, the first of the bottom row, to "
+                                                            "columns x rows - 1; the middle one is half of that.",
+                                          examples=[24])):
+        """One view of the library's quilt of this id, with its grade, as the Looking Glass shows it but for the
+        framing; or of the first frame of its quilt video. The web page frames a medium on its middle view."""
+        try:
+            picture = display.view(find(id), index)
+        except KeyError as problem:
+            raise HTTPException(404, problem.args[0]) from problem
+        except ValueError as problem:  # CannotFrame, or a video that cannot be read.
+            raise HTTPException(400, str(problem)) from problem
+        except NoPyAV as problem:
+            raise HTTPException(501, str(problem)) from problem
+        except RuntimeError as problem:
+            raise HTTPException(503, str(problem)) from problem
+        return Response(picture, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/media/{id}/framing", tags=["framings"], response_model=FramingModel,
+             summary="Get a medium's framing", responses=NOT_FOUND)
+    def get_framing(id: str = FastApiPath(description="The medium's id.", examples=["3f9a1c2e"])):
+        """The framing of the library's medium of this id: the whole picture, zoom 1 and the rest 0, if it has
+        none."""
+        return display.framing(find(id)).full
+
+    @app.put("/api/media/{id}/framing", tags=["framings"], response_model=FramingModel, summary="Frame a medium",
+             responses={**error(400, "A hologram video: it has no views to frame."), **NOT_FOUND,
+                        **error(501, "The screen is not drawn by the GPU, --screen gl.")})
+    def put_framing(framing: FramingModel,
+                    id: str = FastApiPath(description="The medium's id.", examples=["3f9a1c2e"])):
+        """Replaces the framing of the library's quilt or quilt video of this id; a value not given is at its default.
+        If the Looking Glass shows the quilt, it answers once the quilt is drawn with the framing, soon enough to
+        follow the mouse; a video takes it from its next frame. The framing is kept, also after a restart and in the
+        playlist, and the medium's file stays as uploaded."""
+        item = find(id)
+        try:
+            display.set_framing(item, Framing.of(framing.model_dump()))
+        except CannotFrame as problem:
+            raise HTTPException(400, str(problem)) from problem
+        except NoGpu as problem:
+            raise HTTPException(501, str(problem)) from problem
+        return display.framing(item).full
+
+    @app.delete("/api/media/{id}/framing", tags=["framings"], status_code=204, summary="Remove a medium's framing",
+                responses={**error(400, "A hologram video: it has no views to frame."), **NOT_FOUND,
+                           **error(501, "The screen is not drawn by the GPU, --screen gl.")})
+    def remove_framing(id: str = FastApiPath(description="The medium's id.", examples=["3f9a1c2e"])):
+        """Shows the whole picture of the library's medium of this id again, at its own depth."""
+        put_framing(FramingModel(), id)
+        return Response(status_code=204)
+
     # The playlist.
 
     @app.get("/api/playlist", tags=["playlist"], response_model=PlaylistModel, summary="Get the playlist")
@@ -1158,11 +1309,12 @@ def create_app(display, web=None):
 
 
 class _NoGrades(logging.Filter):
-    """Leaves the grades that went well out of the log of the requests: a slider sends many a second."""
+    """Leaves the grades and the framings that went well out of the log of the requests: a slider or the mouse sends
+    many a second."""
 
     def filter(self, record):
         arguments = record.args if isinstance(record.args, tuple) else ()
-        return not (len(arguments) == 5 and arguments[1] == "PUT" and str(arguments[2]).endswith("/grade")
+        return not (len(arguments) == 5 and arguments[1] == "PUT" and str(arguments[2]).endswith(("/grade", "/framing"))
                     and arguments[4] == 200)
 
 

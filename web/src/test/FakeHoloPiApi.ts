@@ -1,5 +1,5 @@
 // A HoloPi API in memory, for the tests: a library, a display, and failures on request.
-import type { Display, Grade, GradeParameter, HoloPiApi, MediaList, Medium, Playlist, ServerStatus, UploadOptions } from '../services/HoloPiApi';
+import type { Display, Framing, Grade, GradeParameter, HoloPiApi, MediaList, Medium, Playlist, ServerStatus, UploadOptions } from '../services/HoloPiApi';
 import { err, ok, type Result } from '../utils/result';
 
 export function medium(fields: Partial<Medium> = {}): Medium {
@@ -258,6 +258,42 @@ export class FakeHoloPiApi implements HoloPiApi {
     this.pendingSaves.shift()?.();
   }
 
+  /** The framings kept, by their media's ids, and those asked for, in order. */
+  framings = new Map<string, Framing>();
+  framingsSet: Framing[] = [];
+  /** Framings wait for finishFraming(), to test what the mouse sends while the screen draws. */
+  holdFramings = false;
+  private pendingFramings: (() => void)[] = [];
+  /** The views given, and those given back. */
+  views: string[] = [];
+  released: string[] = [];
+  /** Every getView() fails with this, when set. */
+  refuseViews: string | null = null;
+  getFraming(id: string): Promise<Result<Framing>> {
+    return this.answer(this.framings.get(id) ?? { zoom: 1, pan_x: 0, pan_y: 0, depth: 0 });
+  }
+  setFraming(id: string, framing: Framing): Promise<Result<void>> {
+    this.framingsSet.push(framing);
+    const set = () => {
+      if (!this.failWith) this.framings.set(id, framing);
+      return this.answer(undefined);
+    };
+    if (!this.holdFramings) return set();
+    return new Promise(resolve => this.pendingFramings.push(() => void set().then(resolve)));
+  }
+  /** Lets the oldest framing waiting be drawn. */
+  finishFraming() {
+    this.pendingFramings.shift()?.();
+  }
+  getView(id: string, index: number): Promise<Result<string>> {
+    if (this.refuseViews) return Promise.resolve(err(this.refuseViews));
+    const url = `blob:${id}/${index}`;
+    this.views.push(url);
+    return this.answer(url);
+  }
+  releaseView(url: string) {
+    this.released.push(url);
+  }
   getStatus(): Promise<Result<ServerStatus>> {
     return this.answer({ version: '0.1.0', screen: this.screen, looking_glass: { serial: 'LKG-PORT-00000', width: 1536, height: 2048 },
                          calibration_error: null, display: this.display });

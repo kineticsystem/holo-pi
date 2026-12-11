@@ -104,3 +104,9 @@ label.number { display: inline-flex; align-items: baseline; gap: 0.4rem; white-s
 label.number input { width: 4.5rem; font: inherit; background: #12151a; color: var(--text); border: 1px solid var(--line); border-radius: 4px; padding: 0.1rem 0.3rem; }
 label.number input:disabled { opacity: 0.45; }
 label.number input[aria-invalid=true] { border-color: var(--danger); }
+.frame { display: flex; flex-wrap: wrap; gap: 1.5rem; align-items: flex-start; }
+.frame .controls { flex: 1 1 16rem; max-width: 26rem; }
+.framing { position: relative; overflow: hidden; height: min(70vh, 40rem); max-width: 100%; background: #000; border: 1px solid var(--line); border-radius: 6px; cursor: grab; touch-action: none; user-select: none; }
+.framing:active { cursor: grabbing; }
+.framing:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
+.framing img { position: absolute; max-width: none; pointer-events: none; }
