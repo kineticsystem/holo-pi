@@ -1,7 +1,6 @@
 // The framing of one medium: its middle view, to zoom, move and bring forward with the mouse, and the same values as
 // sliders. What changes shows on the Looking Glass at once. The frame tab gives it a key, so that another medium
 // starts afresh.
-import { ConfirmButton } from '../components/ConfirmButton';
 import { ErrorMessage } from '../components/ErrorMessage';
 import { FramingView } from '../components/FramingView';
 import { ParameterSlider } from '../components/ParameterSlider';
@@ -17,8 +16,8 @@ export function FramingEditor({ medium, aspect }: FramingEditorProps) {
     <>
       <p className="totals">
         <strong>{medium.name}</strong>
-        <ConfirmButton label="Reset" confirmLabel="Show the whole picture" disabled={!framing.changed}
-                       onConfirm={framing.reset} />
+        {/* At once, without asking twice: the mouse brings any framing back. */}
+        <button disabled={!framing.changed} onClick={framing.reset}>Reset</button>
       </p>
       <ErrorMessage text={framing.error} />
       {framing.loading && <p className="empty">Asking the server…</p>}
