@@ -426,6 +426,10 @@ class Renderer:
             self.set_interleaving(uniform, layout, calibration, reverse, quilt_size, framing)
         gl.glDrawArrays(GL_TRIANGLES, 0, 3)
 
+    def draw_quilt_texture(self, texture, layout, calibration, reverse, quilt_size, framing=None):
+        """Draws the hologram of a quilt that is a texture already, RGB, its rows from the top: for gl_grade.py."""
+        self._draw_textures([texture], QUILT_RGB, layout, calibration, reverse, quilt_size, framing)
+
     def quilt(self, picture, layout, calibration, reverse=False, grade=None, framing=None):
         """Draws the hologram of a quilt, an RGB array, rows from the top, with a grade and a framing, if any: the
         same picture again, with another grade, is much faster, as what does not depend on the grade is kept."""

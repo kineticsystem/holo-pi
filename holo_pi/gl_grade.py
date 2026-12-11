@@ -3,7 +3,7 @@
 A slider moves only a few numbers, so what does not depend on them is done once per picture, and kept:
 
 - the interleaving: for each sub-pixel of the screen, the whole colour of the quilt's pixel it shows, in three
-  textures of the screen's size, one per sub-pixel, and whether it shows the picture at all, with a framing;
+  textures of the screen's size, one per sub-pixel;
 - what the tools that look around a pixel need of it, in three more: its area's light, its texture, its shapes and
   its edges, each view filtered alone, as a picture of its own. Only when one of these tools is first used.
 
@@ -16,9 +16,13 @@ before the others, not among them, as the table can only come last; its size is 
 comes after it. The luminances have a floor and the gains of the edges a limit, as a quilt, unlike a photograph, often
 has a pure black sky: without them, its objects get a bright rim.
 
-A framing, see framing.py, changes which pixel of the quilt a sub-pixel shows: the interleaving is then made again,
-and reads between the quilt's pixels. The filters are not: while the framing changes, the quilt and its filtered
-pictures are kept on the GPU, so that a step is the interleaving only.
+A framing, see framing.py, changes which place of the quilt each sub-pixel shows, at every step of the mouse: an
+interleaving kept would be made again each time. So for a framed quilt the textures are kept for the quilt's pixels,
+not the screen's, as for the whole quilt with a grade, and read between the pixels:
+
+- when the grade changes, each sub-pixel takes its colour from them and its result from the table, in one pass;
+- when the framing changes and the grade stays, the whole quilt is graded once into a texture of its size, and each
+  step interleaves that texture as a quilt without a grade, which is three times faster.
 """
 
 import ctypes
@@ -72,36 +76,19 @@ vec3 encode(vec3 c) {  // Linear to sRGB.
 OF_THE_SCREEN = TEXEL + b"""
 uniform int sub;
 ivec2 place() { return texel(sub, gl_FragCoord.xy / screen); }
-bool framedPlace(out vec2 at, out vec2 first, out vec2 last) {
-    return framedTexel(sub, gl_FragCoord.xy / screen, at, first, last);
-}
 """
 OF_THE_QUILT = b"""
 uniform ivec2 grid, quiltSize;
-const int framed = 0;
 ivec2 place() { return ivec2(gl_FragCoord.xy); }
-bool framedPlace(out vec2 at, out vec2 first, out vec2 last) {
-    at = first = last = vec2(0.0);
-    return false;
-}
 """
 
-# The colour of the quilt's pixel at place(), as tones of GAMMA, and 1; with a framing, of the place between its
-# pixels, or black and 0 outside the picture. Goes after HEAD and one of the two above.
+# The colour of the quilt's pixel at place(), as tones of GAMMA. Goes after HEAD and one of the two above.
 COLOURS = b"""
 uniform sampler2D quilt;
 out vec4 colour;
 void main() {
-    vec3 c = vec3(0.0);
-    float inside = 1.0;
-    if (framed != 0) {
-        vec2 at, first, last;
-        if (framedPlace(at, first, last)) c = texture(quilt, clamp(at, first, last) / vec2(quiltSize)).rgb;
-        else inside = 0.0;
-    } else {
-        c = texelFetch(quilt, place(), 0).rgb;
-    }
-    colour = vec4(pow(decode(c), vec3(1.0 / GAMMA)), inside);
+    vec3 c = texelFetch(quilt, place(), 0).rgb;
+    colour = vec4(pow(decode(c), vec3(1.0 / GAMMA)), 1.0);
 }
 """
 
@@ -216,33 +203,16 @@ float cored(float stops, float noise) {
     return stops / sqrt(1.0 + stops * stops / (LIMIT * LIMIT));
 }
 void main() {
-    vec2 at;  // The place in the quilt, in pixels: a pixel's centre, or between them with a framing.
-    float l, f, wide;
-    if (framed != 0) {
-        vec2 low, high;
-        if (!framedPlace(at, low, high)) {
-            colour = vec4(0.0);
-            return;
-        }
-        at = clamp(at, low, high);
-        vec2 uv = at / vec2(quiltSize);
-        l = texture(luminance, uv).r;
-        f = texture(fine, uv).r;
-        wide = texture(coarse, uv).r;
-    } else {
-        ivec2 pixel = place();
-        at = vec2(pixel) + 0.5;
-        l = texelFetch(luminance, pixel, 0).r;
-        f = texelFetch(fine, pixel, 0).r;
-        wide = texelFetch(coarse, pixel, 0).r;
-    }
-    ivec2 view = ivec2(at) * grid / quiltSize;
+    ivec2 at = place();
+    float l = texelFetch(luminance, at, 0).r;
+    float f = texelFetch(fine, at, 0).r;
+    ivec2 view = at * grid / quiltSize;
     ivec2 first = (view * quiltSize + grid - 1) / grid;
-    vec2 inCell = clamp((at - vec2(first)) / float(shrink), vec2(0.5), vec2(cell) - 0.5);
+    vec2 inCell = clamp((vec2(at - first) + 0.5) / float(shrink), vec2(0.5), vec2(cell) - 0.5);
     vec4 c = texture(guided, (vec2(view * cell) + inCell) / vec2(textureSize(guided, 0)));
     float area = c.x * (l + 1.5) + c.y - 1.5;
     float base = c.z * (l + 1.5) + c.w - 1.5;
-    colour = vec4(area, cored(f - wide, DETAIL_NOISE), l - base, cored(l - f, EDGE_NOISE));
+    colour = vec4(area, cored(f - texelFetch(coarse, at, 0).r, DETAIL_NOISE), l - base, cored(l - f, EDGE_NOISE));
 }
 """
 
@@ -314,20 +284,15 @@ void main() {
 }
 """
 
-# The screen, from the textures and the table.
-SCREEN = HEAD + b"""
-uniform sampler2D colour0, colour1, colour2, around0, around1, around2;
+# The graded value of sub-pixel i, from its quilt pixel's tones, what the tools that look around need of it, and the
+# table.
+GRADED = b"""
 uniform sampler3D table;
 uniform float size, exposure, contrast, highlights, shadows, structure, detail, sharpness;
 uniform int spatial, areas;
-out vec4 colour;
 
-float graded(int i, sampler2D colours, sampler2D arounds) {
-    ivec2 at = ivec2(gl_FragCoord.xy);
-    vec4 kept = texelFetch(colours, at, 0);
-    vec3 tone = kept.rgb;
+float graded(int i, vec3 tone, vec4 around) {
     if (spatial != 0) {
-        vec4 around = texelFetch(arounds, at, 0);
         float gain = dot(vec3(detail, structure, sharpness), around.yzw);
         if (areas != 0) {
             float s = around.x + exposure;
@@ -339,10 +304,38 @@ float graded(int i, sampler2D colours, sampler2D arounds) {
         tone *= exp2(gain / GAMMA);
     }
     tone = mix(tone, 1.0 + (min(tone, 2.0) - 1.0) / 3.0, step(1.0, tone)) * 0.75;
-    return texture(table, (tone * (size - 1.0) + 0.5) / size)[i] * kept.a;  // Black outside a framed picture.
+    return texture(table, (tone * (size - 1.0) + 0.5) / size)[i];
+}
+"""
+
+# The screen, from the textures of its size and the table.
+SCREEN = HEAD + GRADED + b"""
+uniform sampler2D colour0, colour1, colour2, around0, around1, around2;
+out vec4 colour;
+
+float shown(int i, sampler2D colours, sampler2D arounds) {
+    ivec2 at = ivec2(gl_FragCoord.xy);
+    return graded(i, texelFetch(colours, at, 0).rgb, spatial != 0 ? texelFetch(arounds, at, 0) : vec4(0.0));
 }
 void main() {
-    colour = vec4(graded(0, colour0, around0), graded(1, colour1, around1), graded(2, colour2, around2), 1.0);
+    colour = vec4(shown(0, colour0, around0), shown(1, colour1, around1), shown(2, colour2, around2), 1.0);
+}
+"""
+
+# The screen of a framed quilt, from the textures of the quilt's size, read between their pixels, and the table: black
+# outside the picture.
+FRAMED_SCREEN = HEAD + TEXEL + GRADED + b"""
+uniform sampler2D colours, arounds;
+out vec4 colour;
+
+float shown(int i) {
+    vec2 at, first, last;
+    if (!framedTexel(i, gl_FragCoord.xy / screen, at, first, last)) return 0.0;
+    vec2 uv = clamp(at, first, last) / vec2(quiltSize);
+    return graded(i, texture(colours, uv).rgb, spatial != 0 ? texture(arounds, uv) : vec4(0.0));
+}
+void main() {
+    colour = vec4(shown(0), shown(1), shown(2), 1.0);
 }
 """
 
@@ -406,11 +399,12 @@ class GradedQuilt:
         self.framebuffer = framebuffer.value
         self.colours = self.around = None
         self.table = self.tabled = None  # The table, and what it was made for.
-        self.framing = None  # The framing the colours and the around were interleaved with.
-        # While the framing changes: the quilt and its filtered pictures, by name, kept for the next interleaving.
-        self.keeps, self.sources = False, {}
+        self.framing = None  # The framing being drawn: with one, the textures are of the quilt's size.
+        # For a framing: the whole quilt with a grade, that grade, and the grade drawn last without it.
+        self.whole_quilt = self.whole_of = self.drawn = None
         try:
             self.screen = self._program(SCREEN)
+            self.framed_screen = self._program(FRAMED_SCREEN)
             self.layers = self._program(TABLE_LAYER)
         except BaseException:
             self.close()
@@ -419,14 +413,41 @@ class GradedQuilt:
     def draw(self, grade, framing=None):
         """Draws the hologram of the quilt with this grade, and this framing, if any."""
         gl, bound = self.gl, c_int()
+        framing = framing if framing is not None and framing.changes else None
+        # The grade drawn last, again: it is the framing that changes, and more steps of it will follow.
+        key = (grade.values, grade.enabled)
+        whole = framing is not None and key in (self.drawn, self.whole_of)
         gl.glGetIntegerv(GL_FRAMEBUFFER_BINDING, byref(bound))
         gl.glBindFramebuffer(GL_FRAMEBUFFER, self.framebuffer)
         try:
-            self._prepare(grade, framing if framing is not None and framing.changes else None)
+            self._prepare(grade, framing)
+            if whole and self.whole_of != key:
+                self._grade_whole(grade)
+                self.whole_of = key
         finally:
             gl.glBindFramebuffer(GL_FRAMEBUFFER, bound.value)
             gl.glViewport(0, 0, self.renderer.width, self.renderer.height)
-        self._shade(grade)
+        self.drawn = key if framing is not None else None
+        if whole:
+            height, width = self.picture.shape[:2]
+            self.renderer.draw_quilt_texture(self.whole_quilt, self.layout, self.calibration, self.reverse,
+                                             (width, height), framing)
+        else:
+            self._shade(grade)
+
+    def _grade_whole(self, grade):
+        """Grades the whole quilt into a texture of its size, for the steps of a framing."""
+        height, width = self.picture.shape[:2]
+        if self.whole_quilt is None:
+            self.whole_quilt = self._texture(GL_RGBA8, width, height)
+        self.gl.glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, self.whole_quilt, 0)
+        self._check()
+        self.gl.glViewport(0, 0, width, height)
+        framing, self.framing = self.framing, None  # Each pixel of the quilt, not of the screen.
+        try:
+            self._shade(grade)
+        finally:
+            self.framing = framing
 
     def whole(self, grade):
         """The quilt itself with this grade, an RGB array, rows from the top: the same colours as draw()'s."""
@@ -453,14 +474,21 @@ class GradedQuilt:
 
     def _shade(self, grade):
         gl = self.gl
-        self._bind(self.screen, GL_TEXTURE_2D, {f"colour{i}": texture for i, texture in enumerate(self.colours)})
-        if grade.spatial:
-            self._bind(self.screen, GL_TEXTURE_2D, {f"around{i}": texture for i, texture in enumerate(self.around)}, 3)
-        else:  # Not read, but a sampler must not share a unit with one of another kind.
-            self._bind(self.screen, GL_TEXTURE_2D, {f"around{i}": self.colours[0] for i in range(3)}, 3)
-        self._bind(self.screen, GL_TEXTURE_3D, {"table": self.table}, 6)
+        around = self.around if grade.spatial else self.colours  # Not read then, but a sampler needs a texture.
+        if self.framing is None:
+            screen = self.screen
+            self._bind(screen, GL_TEXTURE_2D, {f"colour{i}": texture for i, texture in enumerate(self.colours)})
+            self._bind(screen, GL_TEXTURE_2D, {f"around{i}": texture for i, texture in enumerate(around)}, 3)
+        else:
+            screen = self.framed_screen
+            self._bind(screen, GL_TEXTURE_2D, {"colours": self.colours[0], "arounds": around[0]})
+            height, width = self.picture.shape[:2]
+            self.renderer.set_interleaving(screen.uniform, self.layout, self.calibration, self.reverse,
+                                           (width, height), self.framing)
+        # After the 2D textures: a sampler must not share a unit with one of another kind.
+        self._bind(screen, GL_TEXTURE_3D, {"table": self.table}, 6)
         detail = grade["detail"] / 100
-        self.screen.use(
+        screen.use(
             size=float(TABLE), spatial=int(grade.spatial),
             areas=int(grade["highlights"] != 0 or grade["shadows"] != 0), exposure=float(grade["exposure"]),
             contrast=grade["contrast"] / 200, highlights=grade["highlights"] * 0.015, shadows=grade["shadows"] * 0.02,
@@ -481,23 +509,19 @@ class GradedQuilt:
     # What does not depend on the grade, once.
 
     def _prepare(self, grade, framing=None):
-        if framing != self.framing and self.colours is not None:
-            # Another framing: what was interleaved is of the old one. More will follow: keep what they are made of.
-            self._delete(list(set(self.colours + (self.around or []))))
-            self.colours = self.around = None
-            self.keeps = True
+        if (framing is None) != (self.framing is None) and self.colours is not None:
+            # From the screen's pixels to the quilt's, or back: the textures kept are of the other size.
+            self._delete(list({*self.colours, *(self.around or []), *([self.whole_quilt] if self.whole_quilt else [])}))
+            self.colours = self.around = self.whole_quilt = self.whole_of = None
         self.framing = framing
         if self.colours is None or (grade.spatial and self.around is None):
             height, width = self.picture.shape[:2]
-            quilt = self.sources.get("quilt") or self._upload(self.picture)
-            if self.keeps:
-                self.sources["quilt"] = quilt
+            quilt = self._upload(self.picture)
             if self.colours is None:
                 self.colours = self._interleaved(COLOURS, GL_RGB10_A2, {"quilt": quilt}, width, height)
             if grade.spatial and self.around is None:
                 self.around = self._look_around(quilt, width, height)
-            if not self.keeps:
-                self._delete([quilt])
+            self._delete([quilt])
         made_for = {id: value for id, value in grade.values.items() if id not in SPATIAL}
         if made_for != self.tabled:
             self._fill_table(grade)
@@ -518,9 +542,9 @@ class GradedQuilt:
 
     def _interleaved(self, shader, internal, sources, width, height, **values):
         """What `shader` takes of the quilt's pixel of each sub-pixel of the screen: three textures of its size. Without
-        a calibration, of each pixel of the quilt: one texture of its size, three times."""
+        a calibration, or with a framing, of each pixel of the quilt: one texture of its size, three times."""
         renderer = self.renderer
-        if self.calibration is None:
+        if self.calibration is None or self.framing is not None:
             values.update(grid=(self.layout.columns, self.layout.rows), quiltSize=(width, height))
             return [self._made(HEAD + OF_THE_QUILT + shader, internal, width, height, sources, **values)] * 3
         program = self._program(HEAD + OF_THE_SCREEN + shader)
@@ -529,24 +553,11 @@ class GradedQuilt:
             textures.append(self._texture(internal, renderer.width, renderer.height))
             self._bind(program, GL_TEXTURE_2D, sources)
             program.use(sub=sub, **values)
-            renderer.set_interleaving(program.uniform, self.layout, self.calibration, self.reverse, (width, height),
-                                      self.framing)
+            renderer.set_interleaving(program.uniform, self.layout, self.calibration, self.reverse, (width, height))
             self._fill(textures[-1], renderer.width, renderer.height)
         return textures
 
     def _look_around(self, quilt, width, height):
-        filtered, cell = self.sources.get("filtered") or self._filtered(quilt, width, height)
-        if self.keeps:
-            self.sources["filtered"] = filtered, cell
-        before = list(self.textures)  # But the around itself, made next.
-        around = self._interleaved(AROUND, GL_RGBA16F, filtered, width, height, cell=cell, shrink=SHRINK)
-        kept = [quilt, *self.colours, self.table, *(filtered.values() if self.keeps else [])]
-        self._delete([texture for texture in before if texture not in kept])
-        return around
-
-    def _filtered(self, quilt, width, height):
-        """The quilt's light, each view filtered alone: what AROUND reads, by its names, and the size of a cell of
-        the smaller views."""
         layout = self.layout
         view = {"grid": (layout.columns, layout.rows), "quiltSize": (width, height)}
         luminance = self._made(LUMINANCE, GL_R16F, width, height, {"quilt": quilt})
@@ -567,7 +578,12 @@ class GradedQuilt:
 
         means = averaged(self._made(SMALL, GL_RGBA16F, *small, {"image": luminance}, cell=cell, shrink=SHRINK, **view))
         guided = averaged(self._made(GUIDED, GL_RGBA16F, *small, {"image": means}, epsilons=(0.5**2, 0.2**2)))
-        return {"luminance": luminance, "fine": fine, "coarse": coarse, "guided": guided}, cell
+        before = list(self.textures)
+        around = self._interleaved(AROUND, GL_RGBA16F, {"luminance": luminance, "fine": fine, "coarse": coarse,
+                                                        "guided": guided}, width, height, cell=cell, shrink=SHRINK)
+        kept = (quilt, *self.colours, self.table, self.whole_quilt)
+        self._delete([texture for texture in before if texture not in kept])
+        return around
 
     def _blurred(self, image, width, height, sigma, view):
         weights = _gaussian(sigma)
@@ -620,9 +636,9 @@ class GradedQuilt:
         gl.glActiveTexture(GL_TEXTURE0)
         gl.glGenTextures(1, byref(handle))
         gl.glBindTexture(target, handle)
-        # The quilt and its filtered pictures are read between their pixels by a framing: texelFetch takes the
-        # pixel itself whatever the filter.
-        filter = GL_LINEAR if internal in (GL_RGBA16F, GL_R16F, GL_RGB8) or depth else GL_NEAREST
+        # Linear, for what is read between its pixels: the table, the filters' small pictures, and a framed quilt's
+        # textures. texelFetch takes the pixel itself whatever the filter.
+        filter = GL_LINEAR if internal in (GL_RGBA16F, GL_RGB10_A2, GL_RGBA8) or depth else GL_NEAREST
         gl.glTexParameteri(target, GL_TEXTURE_MIN_FILTER, filter)
         gl.glTexParameteri(target, GL_TEXTURE_MAG_FILTER, filter)
         for axis in (GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TEXTURE_WRAP_R):

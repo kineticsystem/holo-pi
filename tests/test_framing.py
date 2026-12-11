@@ -156,18 +156,34 @@ class GpuFramingTest(unittest.TestCase):
         framing = Framing(zoom=2, pan_x=0.1)
         self.assert_framed(self.draw(framing, quilt, grade=grade), framing)
         graded = self.renderer.graded
-        self.assertFalse(graded.sources)  # Nothing is kept for a framing that does not change.
-        # While it changes, the quilt and its filtered pictures are kept, and nothing piles up on the GPU.
-        other = Framing(zoom=0.8, depth=0.2)
-        self.assert_framed(self.draw(other, quilt, grade=grade), other)
-        self.assertEqual(set(graded.sources), {"quilt", "filtered"})
-        textures = len(graded.textures)
-        self.assert_framed(self.draw(framing, quilt, grade=grade), framing)
+        self.assertIsNone(graded.whole_quilt)
+
+    def test_the_steps_of_a_framing_draw_the_quilt_graded_once(self):
+        quilt = quilt_of(ramp_view())
+        grade, other = Grade.of({"exposure": 1e-4}), Grade.of({"exposure": 2e-4, "sharpness": 1e-4})
+        steps = [Framing(zoom=2, pan_x=0.1), Framing(zoom=0.8, depth=0.2), Framing(zoom=1.5, pan_y=-0.2)]
+        direct = self.draw(steps[0], quilt, grade=grade)
+        graded = self.renderer.graded
+        self.assertIsNone(graded.whole_quilt)  # A first drawing, or another grade: straight from the tones.
+        # The framing changes and the grade stays: the whole quilt is graded once, and looks the same.
+        for framing in steps[1:]:
+            self.assert_framed(self.draw(framing, quilt, grade=grade), framing)
+        whole, textures = graded.whole_of, list(graded.textures)
+        self.assertIsNotNone(graded.whole_quilt)
+        self.assertLessEqual(np.abs(self.draw(steps[0], quilt, grade=grade) - direct).max(), 2)
+        self.assertIs(graded.whole_of, whole)
+        # Another grade is drawn straight again, then graded whole at the next step of the framing, in the same
+        # texture: nothing piles up, also with the tools that look around made meanwhile.
+        self.assert_framed(self.draw(steps[0], quilt, grade=other), steps[0])
+        self.assertIs(graded.whole_of, whole)
+        self.assert_framed(self.draw(steps[1], quilt, grade=other), steps[1])
+        self.assertIsNot(graded.whole_of, whole)
         self.assertIs(self.renderer.graded, graded)
-        self.assertEqual(len(graded.textures), textures)
-        # Back to the whole picture: as one never framed.
-        whole = self.draw(None, quilt, grade=grade)
-        self.assertLessEqual(np.abs(whole - self.draw(None, quilt)).max(), 1)
+        self.assertEqual(len(graded.textures), len(textures) + 1)  # The around, of the quilt's size.
+        # Back to the whole picture: as one never framed, and framed again.
+        unframed = self.draw(None, quilt, grade=grade)
+        self.assertLessEqual(np.abs(unframed - self.draw(None, quilt)).max(), 1)
+        self.assert_framed(self.draw(steps[2], quilt, grade=grade), steps[2])
 
     def test_sharpens_a_framed_quilt(self):
         view = np.full((VIEW[1], VIEW[0], 3), 60, np.uint8)
