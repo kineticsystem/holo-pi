@@ -1,6 +1,6 @@
 # Frame a Medium: Zoom, Pan and Depth, with the Mouse
 
-Branch `framing`.
+Pull request [#20](https://github.com/kineticsystem/holo-pi/pull/20), branch `framing`.
 
 ## Goal
 
