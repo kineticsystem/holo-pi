@@ -110,6 +110,21 @@ def probe(path, name=None):
         raise VideoError(f"cannot read the video {name}: {error}") from error
 
 
+def first_frame(path, name=None):
+    """The first frame of the video at `path`, an RGB array, rows from the top. Raises VideoError if it has none.
+    `name` names it in the error."""
+    av = _av()
+    name = name or str(path)
+    try:
+        with av.open(str(path)) as container:
+            frame = next(container.decode(video=0), None) if container.streams.video else None
+            if frame is None:
+                raise VideoError(f"no frame in the video {name}")
+            return frame.to_ndarray(format="rgb24")
+    except av.error.FFmpegError as error:
+        raise VideoError(f"cannot read the video {name}: {error}") from error
+
+
 def step(width, height, screen_width, screen_height):
     """The columns of the video per pixel of the screen: 1 for a video of the screen's size, 2 for one twice as
     wide. Raises VideoError for any other size."""
