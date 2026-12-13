@@ -14,7 +14,8 @@ A name is unique: an upload of a name the library has replaces that item, and
 keeps its id and its place, so that what refers to it still does.
 
 A quilt may have a grade, see grade.py: kept in its entry, its file stays as
-uploaded. A replacement starts without one.
+uploaded. A quilt or a quilt video may have a framing, see framing.py, kept the
+same way. A replacement starts without them.
 
 The items are in an order of their own, that of index.json: a new one goes last,
 and reorder() puts them in another.
@@ -44,8 +45,8 @@ QUILT, QUILT_VIDEO, HOLOGRAM_VIDEO = "quilt", "quilt video", "hologram video"
 INDEX = "index.json"
 # The longest name, in bytes: what the file systems a download goes to take.
 LONGEST_NAME = 255
-# How long after the last change of a grade the index is written: a slider changes it many times a second, and the
-# disk of a Raspberry Pi is often an SD card.
+# How long after the last change of a grade or of a framing the index is written: a slider changes it many times a
+# second, and the disk of a Raspberry Pi is often an SD card.
 SAVE_S = 1
 
 
@@ -75,6 +76,7 @@ class Item:
     duration: Optional[float] = None  # In seconds.
     codec: Optional[str] = None  # A video's, e.g. hevc.
     grade: Optional[dict] = None  # A quilt's grade, as Grade.kept gives it; None for a quilt shown as it is.
+    framing: Optional[dict] = None  # Its framing, as Framing.kept gives it; None for the whole picture.
 
     @property
     def layout(self):
@@ -96,7 +98,7 @@ class Library:
         self.folder = Path(folder)
         self.lock = threading.RLock()
         self.items = {}  # By id, in the library's order.
-        self.timer = None  # Writes the index a while after a grade changed.
+        self.timer = None  # Writes the index a while after a grade or a framing changed.
         self._load()
 
     def _load(self):
@@ -238,24 +240,33 @@ class Library:
         """Keeps the grade of a quilt, a Grade: in memory at once, in the index SAVE_S after the last change."""
         with self.lock:
             item.grade = grade.kept
-            if self.timer is not None:
-                self.timer.cancel()
-            self.timer = threading.Timer(SAVE_S, self.flush)
-            self.timer.daemon = True
-            self.timer.start()
+            self._save_later()
+
+    def set_framing(self, item, framing):
+        """Keeps the framing of a quilt or of a quilt video, a Framing, as set_grade() keeps a grade."""
+        with self.lock:
+            item.framing = framing.kept
+            self._save_later()
+
+    def _save_later(self):
+        if self.timer is not None:
+            self.timer.cancel()
+        self.timer = threading.Timer(SAVE_S, self.flush)
+        self.timer.daemon = True
+        self.timer.start()
 
     def flush(self):
-        """Writes the grades not written yet, if any."""
+        """Writes the grades and the framings not written yet, if any."""
         with self.lock:
             if self.timer is None:
                 return
             try:
                 self._save()
             except OSError as error:
-                log.warning("Cannot keep the grades in %s: %s", self.folder, error)
+                log.warning("Cannot keep the grades and the framings in %s: %s", self.folder, error)
 
     def rename(self, item, name):
-        """Gives an item another name; its file, its id, its layout, its grade and its place stay. The name keeps the
+        """Gives an item another name; its file, its id, its layout, its grade, its framing and its place stay. The name keeps the
         file's extension, added if it is not there, as a download needs it. Raises ValueError for a name no file can
         have, and NameTaken for one another item has."""
         name = name.strip()

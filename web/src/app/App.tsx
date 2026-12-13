@@ -2,6 +2,7 @@
 import { Tabs } from '../components/Tabs';
 import { DisplayPanel } from '../features/DisplayPanel';
 import { ErrorBoundary } from '../features/ErrorBoundary';
+import { FramePanel } from '../features/FramePanel';
 import { GradePage } from '../features/GradePage';
 import { Header } from '../features/Header';
 import { LibraryPanel } from '../features/LibraryPanel';
@@ -17,6 +18,7 @@ import { formatRoute } from '../utils/routeUtils';
 const TABS = [
   { label: 'Library', href: formatRoute({ page: 'library' }) },
   { label: 'Play', href: formatRoute({ page: 'play' }) },
+  { label: 'Frame', href: formatRoute({ page: 'frame' }) },
 ];
 
 const services: Services = { api: makeHttpHoloPiApi() };
@@ -45,9 +47,11 @@ export function App() {
           </div>
           <div className="tabbed">
             <Tabs tabs={TABS} current={formatRoute(route)} />
-            {route.page === 'play'
-              ? <ErrorBoundary key="play" name="play tab"><PlayPanel /></ErrorBoundary>
-              : <ErrorBoundary key="library" name="library"><LibraryPanel /></ErrorBoundary>}
+            {route.page === 'play' && <ErrorBoundary key="play" name="play tab"><PlayPanel /></ErrorBoundary>}
+            {route.page === 'frame' && <ErrorBoundary key="frame" name="frame tab"><FramePanel /></ErrorBoundary>}
+            {route.page !== 'play' && route.page !== 'frame' && (
+              <ErrorBoundary key="library" name="library"><LibraryPanel /></ErrorBoundary>
+            )}
           </div>
         </main>
       </HoloPiStoreProvider>

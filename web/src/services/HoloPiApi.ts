@@ -81,6 +81,10 @@ export type GradeParameter = {
   decimals: number;
 };
 
+/** How much of a quilt's or a quilt video's picture is shown, and how deep it stands: the whole picture is zoom 1 and
+ * the rest 0. The pans are in widths and heights of the picture, to the right and up; the depth is the shift of the
+ * last view against the first, in widths of it, towards the viewer above 0. */
+export type Framing = { zoom: number; pan_x: number; pan_y: number; depth: number };
 export type ServerStatus = {
   version: string;
   screen: string;
@@ -129,6 +133,13 @@ export interface HoloPiApi {
   setGrade(id: string, grade: Grade): Promise<Result<void>>;
   /** Keeps a quilt with its grade as a new quilt, which it answers; the quilt and what is shown stay. */
   saveGraded(id: string): Promise<Result<Medium>>;
+  getFraming(id: string, signal?: AbortSignal): Promise<Result<Framing>>;
+  /** Replaces a medium's framing; if the Looking Glass shows the quilt, it answers once it is drawn with it. */
+  setFraming(id: string, framing: Framing): Promise<Result<void>>;
+  /** One view of a quilt, with its grade, or of a quilt video's first frame: an address for an image, to give back
+   * with releaseView() when it is no longer shown. */
+  getView(id: string, index: number, signal?: AbortSignal): Promise<Result<string>>;
+  releaseView(url: string): void;
   getStatus(signal?: AbortSignal): Promise<Result<ServerStatus>>;
   /** Where a medium's file downloads from. */
   contentUrl(id: string): string;

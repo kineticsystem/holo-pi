@@ -15,6 +15,7 @@
   - [The Web Page](#the-web-page)
   - [Show a Quilt](#show-a-quilt)
   - [Grade a Quilt](#grade-a-quilt)
+  - [Frame a Medium](#frame-a-medium)
   - [The Library](#the-library)
   - [Play a Video](#play-a-video)
   - [Play One after the Other](#play-one-after-the-other)
@@ -47,7 +48,7 @@ The hologram is a quilt, the format of Looking Glass's still holograms: one imag
 - shows that image on the Portrait, pixel for pixel, straight through the Pi's HDMI, with no desktop and no window;
 - keeps every quilt in a library on its disk, to show again by its id or its name, at once, and shows the last one again after the Pi restarts, or a test quilt until the first one comes.
 
-It also plays videos of quilts in a loop, interleaving each frame on the Pi's GPU as it is shown, and videos already interleaved for the Portrait, as the ones the Portrait keeps on its own drive, see [Play a Video](#play-a-video). Its web page shows it all, and uploads, see [The Web Page](#the-web-page), and grades quilts while the Portrait shows them, see [Grade a Quilt](#grade-a-quilt).
+It also plays videos of quilts in a loop, interleaving each frame on the Pi's GPU as it is shown, and videos already interleaved for the Portrait, as the ones the Portrait keeps on its own drive, see [Play a Video](#play-a-video). Its web page shows it all, and uploads, see [The Web Page](#the-web-page), grades quilts while the Portrait shows them, see [Grade a Quilt](#grade-a-quilt), and frames them with the mouse, see [Frame a Medium](#frame-a-medium).
 
 <!-- The source is docs/diagrams/overview.mmd: change it, then run bin/render-diagrams.sh. -->
 <p align="center"><img src="docs/diagrams/overview.svg" alt="Any computer on the network, a browser, curl or a script, uploads a quilt or a video with POST /api/media and shows it with PUT /api/display on HoloPi's server, which runs in Docker on the Raspberry Pi, holo.local, keeps its library and its web page, and draws on the Looking Glass Portrait over HDMI with the GPU; the Portrait gives the server its calibration over USB." width="404"></p>
@@ -159,7 +160,7 @@ Reboot. The login prompt is only of use with a keyboard and a user with a passwo
 
 ### The Web Page
 
-The Pi serves a web page, on the same port as its API: http://holo.local:8095, or the Pi's address, e.g. http://192.168.100.41:8095. It shows what the Looking Glass shows, with a video's frame rate and decoder, and the media kept on the Pi: a click on a row shows it, the arrow keys show the one above or below, a row dragged by its grip, ⠿, or moved with Alt and the arrow keys, puts the library in another order, and each can be renamed, downloaded or removed, one, those ticked or all at once; quilts and videos dropped on it, one or many, are uploaded, and the first is shown at once. Its **Play** tab, next to **Library**, plays them [one after the other](#play-one-after-the-other). Its header links the API's documentation.
+The Pi serves a web page, on the same port as its API: http://holo.local:8095, or the Pi's address, e.g. http://192.168.100.41:8095. It shows what the Looking Glass shows, with a video's frame rate and decoder, and the media kept on the Pi: a click on a row shows it, the arrow keys show the one above or below, a row dragged by its grip, ⠿, or moved with Alt and the arrow keys, puts the library in another order, and each can be renamed, downloaded or removed, one, those ticked or all at once; quilts and videos dropped on it, one or many, are uploaded, and the first is shown at once. Its **Play** tab, next to **Library**, plays them [one after the other](#play-one-after-the-other), and its **Frame** tab [frames](#frame-a-medium) the one shown. Its header links the API's documentation.
 
 <p align="center"><img src="docs/images/web-page.png" alt="HoloPi's web page: on the left, what the Looking Glass shows, the helix quilt video at 23.2 of 24 frames per second with the hardware decoder, and the upload, an area to drop files on with their layout; on the right, the library of five quilts and quilt videos, each row with a box to tick, Download and Remove, the helix video's row marked on screen." width="700"></p>
 
@@ -236,6 +237,31 @@ A script grades with [the API](docs/API.md#the-grades):
 
 ```bash
 curl -X PUT -H "Content-Type: application/json" -d '{"exposure": 0.5, "saturation": 20}' http://holo.local:8095/api/media/<id>/grade
+```
+
+### Frame a Medium
+
+Framing chooses which part of a quilt or of a quilt video the Portrait shows, and where its scene lies in depth. Show a medium of the library, then open the **Frame** tab of the web page. It shows the middle view of the medium, with its grade, in a frame of the Portrait's shape, and the Portrait follows the mouse:
+
+| With the mouse | With the keys | What it does |
+|---|---|---|
+| The wheel, or a pinch | `+` and `-` | Zooms in and out, around the pointer: from half the size, with black around the picture, to 4 times. |
+| A drag | The arrow keys | Moves the picture. |
+| The wheel with Shift | Page Up and Page Down | Brings the scene towards us, or moves it away. |
+| A double click | `0` | Shows the whole picture again, as **Reset** does. |
+
+The four sliders beside the view, **Zoom**, **Right**, **Up** and **Depth**, set the same values. The depth shows on the Portrait only: it shifts each view sideways by its distance from the middle one, which is the view the tab shows and so does not move. What lies on the plane of the screen is the sharpest on a Looking Glass, so the depth is also how we choose what is sharp.
+
+For a video, the tab shows the first frame, and the video takes the framing from its next frame while it plays.
+
+There is nothing to save: the server keeps the framing with the medium as we work, also across a restart and in the playlist, and never changes the file, so **Download** gives the original. An upload of the same name replaces the medium and drops its framing. A quilt saved with its grade as a new quilt has the same framing.
+
+On a Pi 5, a step takes about 23 ms, with or without a grade. Hologram videos cannot be framed, as they have no views, and framing needs the GPU, `--screen gl`, as the container shows the media; otherwise the tab says why.
+
+A script frames with [the API](docs/API.md#the-framings):
+
+```bash
+curl -X PUT -H "Content-Type: application/json" -d '{"zoom": 1.5, "pan_x": 0.1, "depth": 0.02}' http://holo.local:8095/api/media/<id>/framing
 ```
 
 ### The Library
@@ -321,6 +347,10 @@ The API is on `/api`, documented by the server itself with Swagger UI on [`/api/
 | `DELETE /api/media/{id}/grade` | Removes its grade. |
 | `POST /api/media/{id}/graded-copies` | Saves the quilt with its grade, as a new quilt. |
 | `GET /api/grade-parameters` | What a grade is made of, with the ranges. |
+| `GET /api/media/{id}/framing` | A medium's framing, see [Frame a Medium](#frame-a-medium). |
+| `PUT /api/media/{id}/framing` | Frames a quilt or a quilt video, e.g. `{"zoom": 1.5, "pan_x": 0.1, "depth": 0.02}`. |
+| `DELETE /api/media/{id}/framing` | Removes its framing. |
+| `GET /api/media/{id}/views/{index}` | One view of a quilt, with its grade, or of a quilt video's first frame, as a JPEG. |
 | `GET /api/playlist` | Which media play one after the other, see [Play One after the Other](#play-one-after-the-other). |
 | `PUT /api/playlist` | Sets them, and for how long each, `{"items": [...]}`. |
 | `GET /api/display` | What the Looking Glass shows, whether it is on the screen, where or why not, and how a video plays. |

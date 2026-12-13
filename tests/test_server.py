@@ -63,13 +63,14 @@ class GpuScreen(FakeScreen):
         self.events = []  # The transitions, and what is shown, in order.
 
     grades = True
+    framings = True
 
-    def show_quilt(self, picture, layout, calibration, reverse=False, grade=None):
+    def show_quilt(self, picture, layout, calibration, reverse=False, grade=None, framing=None):
         if not self.on:
             raise RuntimeError("no screen of 1536 x 2048")
         self.events.append("quilt")
         self.quilts.append((picture.shape, (layout.columns, layout.rows), reverse))
-        self.grade = grade
+        self.grade, self.framing = grade, framing
         return "the fake GPU"
 
     def transition(self, kind, seconds):
@@ -80,8 +81,9 @@ class GpuScreen(FakeScreen):
             raise RuntimeError("no screen of 1536 x 2048")
         return 255 - picture
 
-    def show_quilt_frame(self, frame, layout, calibration, reverse=False):
+    def show_quilt_frame(self, frame, layout, calibration, reverse=False, framing=None):
         self.events.append("frame")
+        self.framing = framing
         self.frames_shown.append((frame.format.name, frame.width, frame.height, (layout.columns, layout.rows)))
         return "the fake GPU"
 
@@ -439,6 +441,7 @@ class ServerTest(ApiTest):
         self.assertEqual(set(spec["paths"]), {"/api/media", "/api/media/order", "/api/media/{id}",
                                               "/api/media/{id}/content", "/api/media/{id}/name",
                                               "/api/media/{id}/grade", "/api/media/{id}/graded-copies",
+                                              "/api/media/{id}/framing", "/api/media/{id}/views/{index}",
                                               "/api/grade-parameters", "/api/playlist",
                                               "/api/display", "/api/status", "/api/calibration"})
         for methods in spec["paths"].values():
@@ -465,6 +468,132 @@ class ServerTest(ApiTest):
     def test_without_a_web_page_home_leads_to_the_documentation(self):
         response = self.client.get("/", follow_redirects=False)
         self.assertEqual((response.status_code, response.headers["location"]), (307, "/api/docs"))
+
+
+class FramingTest(ApiTest):
+    """The framings and the views, on a fake screen with a GPU."""
+
+    def setUp(self):
+        super().setUp()
+        self.screen = GpuScreen()
+        self.display, self.client = self.server(self.screen)
+        self.id = self.upload(play=True).json()["id"]
+        self.path = f"/api/media/{self.id}/framing"
+
+    def view(self, index, id=None):
+        response = self.client.get(f"/api/media/{id or self.id}/views/{index}")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual((response.headers["content-type"], response.headers["cache-control"]),
+                         ("image/jpeg", "no-store"))
+        return np.asarray(Image.open(io.BytesIO(response.content)).convert("RGB")).astype(int)
+
+    def test_a_medium_shows_its_whole_picture_at_first(self):
+        self.assertEqual(self.client.get(self.path).json(), {"zoom": 1, "pan_x": 0, "pan_y": 0, "depth": 0})
+        self.assertIsNone(self.screen.framing)
+
+    def test_frames_the_quilt_shown_at_once(self):
+        shows = len(self.screen.quilts)
+        response = self.client.put(self.path, json={"zoom": 2, "pan_x": 0.1, "depth": -0.05})
+        self.assertEqual((response.status_code, response.json()),
+                         (200, {"zoom": 2, "pan_x": 0.1, "pan_y": 0, "depth": -0.05}))
+        self.assertEqual(len(self.screen.quilts), shows + 1)
+        self.assertEqual(self.screen.framing.uniform, (2, 0.1, 0, -0.05))
+        # A value not given is at its default again, and the grade stays.
+        self.client.put(f"/api/media/{self.id}/grade", json={"exposure": 1})
+        self.client.put(self.path, json={"pan_y": 0.2})
+        self.assertEqual(self.screen.framing.uniform, (1, 0, 0.2, 0))
+        self.assertEqual(self.screen.grade.values, {"exposure": 1})
+
+    def test_frames_a_quilt_not_shown_without_showing_it(self):
+        other = self.upload("other_qs8x6a0.75.png").json()["id"]
+        shows = len(self.screen.quilts)
+        self.assertEqual(self.client.put(f"/api/media/{other}/framing", json={"zoom": 3}).status_code, 200)
+        self.assertEqual(len(self.screen.quilts), shows)
+        self.show(media_id=other)
+        self.assertEqual(self.screen.framing.zoom, 3)
+
+    def test_removing_the_framing_shows_the_whole_picture(self):
+        self.client.put(self.path, json={"zoom": 2})
+        self.assertEqual(self.client.delete(self.path).status_code, 204)
+        self.assertIsNone(self.screen.framing)
+        self.assertEqual(self.client.get(self.path).json()["zoom"], 1)
+
+    def test_refuses_a_value_out_of_its_range(self):
+        for framing in ({"zoom": 0.1}, {"zoom": 9}, {"pan_x": 2}, {"depth": -1}, {"zoom": "large"}):
+            self.assertEqual(self.client.put(self.path, json=framing).status_code, 422, framing)
+        self.assertEqual(self.client.put("/api/media/nothing/framing", json={}).status_code, 404)
+
+    def test_a_framing_is_kept_after_a_restart(self):
+        self.client.put(self.path, json={"zoom": 1.5, "depth": 0.1})
+        self.display.stop()
+        screen = GpuScreen()
+        display, client = self.server(screen)
+        display.restore()
+        display.retry()
+        self.assertEqual(client.get(self.path).json(), {"zoom": 1.5, "pan_x": 0, "pan_y": 0, "depth": 0.1})
+        self.assertEqual(screen.framing.uniform, (1.5, 0, 0, 0.1))
+
+    def test_a_replacement_starts_without_a_framing(self):
+        self.client.put(self.path, json={"zoom": 2})
+        self.upload(play=True)
+        self.assertIsNone(self.screen.framing)
+
+    def test_a_graded_copy_keeps_the_framing(self):
+        self.client.put(self.path, json={"zoom": 2})
+        self.client.put(f"/api/media/{self.id}/grade", json={"exposure": 1})
+        saved = self.client.post(f"/api/media/{self.id}/graded-copies").json()
+        self.assertEqual(self.client.get(f"/api/media/{saved['id']}/framing").json()["zoom"], 2)
+
+    def test_needs_the_gpu(self):
+        display, client = self.server(FakeScreen())
+        response = client.put(self.path, json={"zoom": 2})
+        self.assertEqual(response.status_code, 501)
+        self.assertIn("--screen gl", response.json()["error"])
+        self.assertEqual(client.get(self.path).json()["zoom"], 1)
+
+    def test_gives_a_view_of_a_quilt(self):
+        # View v of the numbered quilt is filled with v + 1.
+        for index in (0, 24, 47):
+            view = self.view(index)
+            self.assertEqual(view.shape, (56, 42, 3))
+            self.assertLessEqual(np.abs(view - (index + 1)).max(), 2)
+
+    def test_a_view_has_the_quilts_grade(self):
+        self.client.put(f"/api/media/{self.id}/grade", json={"exposure": 1})
+        self.assertLessEqual(np.abs(self.view(24) - (255 - 25)).max(), 2)  # The fake's grade: the negative.
+        self.client.put(f"/api/media/{self.id}/grade", json={"exposure": 1, "enabled": False})
+        self.assertLessEqual(np.abs(self.view(24) - 25).max(), 2)
+
+    def test_a_graded_view_needs_the_looking_glass(self):
+        self.client.put(f"/api/media/{self.id}/grade", json={"exposure": 1})
+        self.screen.on = False
+        self.assertEqual(self.client.get(f"/api/media/{self.id}/views/24").status_code, 503)
+
+    def test_a_quilt_has_no_view_past_its_last(self):
+        response = self.client.get(f"/api/media/{self.id}/views/48")
+        self.assertEqual(response.status_code, 404)
+        self.assertIn("views 0 to 47", response.json()["error"])
+        self.assertEqual(self.client.get(f"/api/media/{self.id}/views/-1").status_code, 422)
+        self.assertEqual(self.client.get("/api/media/nothing/views/0").status_code, 404)
+
+    @unittest.skipIf(hologram_video is None, "no PyAV")
+    def test_frames_a_quilt_video_while_it_plays(self):
+        video = quilt_video(self.state / "made.mkv", numbered_quilt()).read_bytes()
+        id = self.upload("test_qs8x6a0.75.mkv", video, play=True).json()["id"]
+        self.assertIsNone(self.screen.framing)
+        self.assertEqual(self.client.put(f"/api/media/{id}/framing", json={"zoom": 2}).status_code, 200)
+        wait_for(lambda: self.screen.framing is not None, "a frame with the framing")
+        self.assertEqual(self.screen.framing.zoom, 2)
+        self.assertLessEqual(np.abs(self.view(24, id) - 25).max(), 2)  # Of its first frame.
+
+    @unittest.skipIf(hologram_video is None, "no PyAV")
+    def test_a_hologram_video_has_no_views(self):
+        video = hologram_video(self.state / "made.mkv", 1536, 2048).read_bytes()
+        id = self.upload("hologram.mkv", video).json()["id"]
+        for response in (self.client.put(f"/api/media/{id}/framing", json={"zoom": 2}),
+                         self.client.get(f"/api/media/{id}/views/0")):
+            self.assertEqual(response.status_code, 400)
+            self.assertIn("hologram video", response.json()["error"])
 
 
 class GradeTest(ApiTest):

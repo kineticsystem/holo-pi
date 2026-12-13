@@ -86,6 +86,17 @@ export function selectGradable(state: HoloPiState): { id: string; why: null } | 
   return { id: medium.id, why: null };
 }
 
+/** The medium that can be framed, the quilt or the quilt video the Looking Glass shows, and why none can, if so. */
+export function selectFramable(state: HoloPiState): { medium: Medium; why: null } | { medium: null; why: string } {
+  if (state.status && state.status.screen !== 'gl') return { medium: null, why: 'Framing needs the GPU: --screen gl' };
+  const medium = state.display?.source === 'media' ? state.display.media : null;
+  if (!medium) return { medium: null, why: 'Show a quilt or a quilt video of the library to frame it' };
+  if (medium.kind === 'hologram video') {
+    return { medium: null, why: 'A hologram video is interleaved already: it has no views to frame' };
+  }
+  return { medium, why: null };
+}
+
 /** The quilts whose grade can be copied to the quilt `id`: the other graded ones, in the library's order. */
 export function selectGradeSources(state: HoloPiState, id: string): Medium[] {
   return (state.media ?? []).filter(medium => medium.grade !== null && medium.id !== id);

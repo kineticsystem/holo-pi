@@ -1,7 +1,7 @@
 // The real client of HoloPi's API, over HTTP, on the server that serves the page: fetch for the requests, and
 // XMLHttpRequest for the uploads, as fetch cannot say how much of a request is sent.
 import { err, ok, type Result } from '../utils/result';
-import type { Display, Grade, GradeParameter, HoloPiApi, MediaList, Medium, Playlist, ServerStatus, UploadOptions } from './HoloPiApi';
+import type { Display, Framing, Grade, GradeParameter, HoloPiApi, MediaList, Medium, Playlist, ServerStatus, UploadOptions } from './HoloPiApi';
 
 /** What an answer that is not ok says: the server's {"error": ...}, or else its status. */
 async function problem(response: Response): Promise<string> {
@@ -61,6 +61,20 @@ export function makeHttpHoloPiApi(baseUrl = ''): HoloPiApi {
       map(request<FlatGrade>(`${api}/media/${encodeURIComponent(id)}/grade`,
                              json('PUT', { ...grade.values, enabled: grade.enabled })), () => undefined),
     saveGraded: id => request<Medium>(`${api}/media/${encodeURIComponent(id)}/graded-copies`, { method: 'POST' }),
+    getFraming: (id, signal) => request<Framing>(`${api}/media/${encodeURIComponent(id)}/framing`, { signal }),
+    setFraming: (id, framing) =>
+      map(request<Framing>(`${api}/media/${encodeURIComponent(id)}/framing`, json('PUT', framing)), () => undefined),
+    getView: async (id, index, signal) => {
+      try {
+        const response = await fetch(`${api}/media/${encodeURIComponent(id)}/views/${index}`, { signal });
+        if (!response.ok) return err(await problem(response));
+        return ok(URL.createObjectURL(await response.blob()));
+      } catch (error) {
+        if (error instanceof DOMException && error.name === 'AbortError') return err('stopped');
+        return err(`cannot reach the server: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    },
+    releaseView: url => URL.revokeObjectURL(url),
     getStatus: signal => request<ServerStatus>(`${api}/status`, { signal }),
     upload: (file: File, options: UploadOptions, onProgress, signal) =>
       new Promise<Result<Medium>>(resolve => {
